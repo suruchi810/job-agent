@@ -6,7 +6,7 @@ import streamlit as st
 from agent import JobAgent
 from analyzer import extract_text_from_pdf
 from models import MODELS
-from tools import TOOL_SCHEMAS, Toolbox, load_saved_jobs
+from tools import TOOL_SCHEMAS, FileJobs, Toolbox
 
 st.set_page_config(page_title="Job Agent", page_icon="🧭")
 
@@ -98,7 +98,7 @@ if new_chat or state.get("setup") != setup:
 
 with st.sidebar:
     st.header("⭐ Saved jobs")
-    saved_jobs = load_saved_jobs()
+    saved_jobs = FileJobs().load()
     for job in saved_jobs:
         st.markdown(f"**{job['title']}**, {job['location']} ({job['score']}/100)")
         st.caption(job["reason"])

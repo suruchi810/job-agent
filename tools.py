@@ -68,11 +68,11 @@ class Toolbox:
     stay here, so the LLM cannot change them.
     """
 
-    def __init__(self, resume_text, api_key, model, jobs_file=JOBS_FILE, saved_file=SAVED_FILE):
+    def __init__(self, resume_text, api_key, model, saved_jobs=None, jobs_file=JOBS_FILE):
         self.resume_text = resume_text
         self.api_key = api_key
         self.model = model
-        self.saved_file = Path(saved_file)
+        self.saved_jobs = saved_jobs or FileJobs()
         self.jobs = json.loads(Path(jobs_file).read_text(encoding="utf-8"))
         self.scores = {}  # job id -> score, filled by match_score
         self.tools = {
@@ -154,17 +154,29 @@ class Toolbox:
         job = self.get_job(job_id)
         if job["id"] not in self.scores:
             raise ToolError(f"Job {job['id']} has no score yet. Call match_score first.")
-        saved = load_saved_jobs(self.saved_file)
-        if any(item["id"] == job["id"] for item in saved):
-            return {"status": "already saved", "job_id": job["id"]}
-        saved.append({
+        added = self.saved_jobs.add({
             "id": job["id"], "title": job["title"], "location": job["location"],
-            "score": self.scores[job["id"]], "reason": reason, "saved_on": date.today().isoformat(),
+            "score": self.scores[job["id"]], "reason": str(reason), "saved_on": date.today().isoformat(),
         })
-        self.saved_file.write_text(json.dumps(saved, indent=2, ensure_ascii=False), encoding="utf-8")
-        return {"status": "saved", "job_id": job["id"]}
+        return {"status": "saved" if added else "already saved", "job_id": job["id"]}
 
 
-def load_saved_jobs(saved_file=SAVED_FILE):
-    saved_file = Path(saved_file)
-    return json.loads(saved_file.read_text(encoding="utf-8")) if saved_file.exists() else []
+class FileJobs:
+    """Saved jobs in one local file, for the terminal and Streamlit versions (one user, no login).
+
+    The API uses UserJobs in database.py instead. Both have load() and add(), so the tools don't care which one it is.
+    """
+
+    def __init__(self, path=SAVED_FILE):
+        self.path = Path(path)
+
+    def load(self):
+        return json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else []
+
+    def add(self, job):
+        """Returns False if the job was already saved."""
+        saved = self.load()
+        if any(item["id"] == job["id"] for item in saved):
+            return False
+        self.path.write_text(json.dumps([*saved, job], indent=2, ensure_ascii=False), encoding="utf-8")
+        return True

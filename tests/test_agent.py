@@ -9,7 +9,7 @@ from openai import BadRequestError
 import agent as agent_module
 import tools
 from agent import JobAgent
-from tools import TOOL_SCHEMAS, Toolbox, load_saved_jobs
+from tools import TOOL_SCHEMAS, FileJobs, Toolbox
 
 
 class FakeLLM:
@@ -42,7 +42,7 @@ def use(*calls):
 def box(tmp_path, monkeypatch):
     report = {"match_score": 80, "verdict": "Good match", "matching_skills": ["Python"], "missing_skills": []}
     monkeypatch.setattr(tools, "analyze_resume", lambda *args: report)
-    return Toolbox("Skills: Python", "key", "model", saved_file=tmp_path / "saved.json")
+    return Toolbox("Skills: Python", "key", "model", FileJobs(tmp_path / "saved.json"))
 
 
 def make_agent(box, *replies):
@@ -92,7 +92,7 @@ def test_save_needs_score_and_skips_duplicates(box):
     box.match_score("j2")
     assert box.run("save_job", request)["status"] == "saved"
     assert box.run("save_job", request)["status"] == "already saved"
-    saved = load_saved_jobs(box.saved_file)
+    saved = box.saved_jobs.load()
     assert len(saved) == 1 and saved[0]["score"] == 80
 
 
@@ -115,12 +115,12 @@ def test_saving_waits_for_the_user(box, approved):
     box.match_score("J2")
     agent, _ = make_agent(box, use(("save_job", {"job_id": "J2", "reason": "fits"})), say("ok"))
     assert [step["type"] for step in agent.run()] == ["approval"]
-    assert load_saved_jobs(box.saved_file) == []
+    assert box.saved_jobs.load() == []
     with pytest.raises(RuntimeError):
         agent.ask("something else")
     agent.decide(approved)
     assert [step["type"] for step in agent.run()] == ["tool", "answer"]
-    assert len(load_saved_jobs(box.saved_file)) == (1 if approved else 0)
+    assert len(box.saved_jobs.load()) == (1 if approved else 0)
 
 
 def test_each_save_needs_its_own_approval(box):

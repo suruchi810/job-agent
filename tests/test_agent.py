@@ -227,8 +227,14 @@ def test_empty_reply_is_retried(box):
 def test_answer_in_the_wrong_letters_is_asked_again(box):
     agent, llm = make_agent(box, say("कृपया अपना रिज़्यूमे भेजें"), say("Here is your job"))  # the question is "hello"
     assert list(agent.run())[-1]["text"] == "Here is your job"
-    assert "wrong letters" in llm.sent[1][-1]["content"]
-    assert "wrong letters" not in json.dumps(agent.messages)  # the correction does not stay in the chat
+    assert "wrong language" in llm.sent[1][-1]["content"]
+    assert "wrong language" not in json.dumps(agent.messages)  # the correction does not stay in the chat
+
+
+def test_hinglish_answer_to_an_english_question_is_asked_again(box):
+    agent, llm = make_agent(box, say("Aapke liye best job Python Developer hai."), say("The best job is Python Developer."))
+    assert list(agent.run())[-1]["text"] == "The best job is Python Developer."
+    assert "wrong language" in llm.sent[1][-1]["content"]
 
 
 def test_hindi_answer_is_fine_for_a_hindi_question(box):

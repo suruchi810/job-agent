@@ -10,7 +10,7 @@ import json
 
 from openai import BadRequestError, OpenAI
 
-from language import INSTRUCTIONS, find_language, is_wrong_script
+from language import INSTRUCTIONS, find_language, is_wrong_language
 from models import call_with_fallback
 
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
@@ -47,8 +47,6 @@ Language (very important):
 - Write the final answer, and the save_job reason, in the same language AND the same alphabet as the user's latest message.
 - Hinglish means Hindi written in English letters. If the user writes Hinglish, answer in simple Hinglish with English
   letters. Do not use Devanagari and do not switch to full English, even though the tool results are in English.
-  Example question: "mere liye kaunsi job sahi hai?"
-  Example answer: "Aapke liye Junior Python Developer job sabse sahi hai, kyunki aapko Python aur Git aata hai."
 - If the user writes English, answer in English. If the user writes Devanagari, answer in Devanagari.
 """
 
@@ -137,11 +135,11 @@ class JobAgent:
                     model=model, messages=messages, tools=self.tool_schemas, temperature=0.2
                 ))
                 reply = response.choices[0].message
-                wrong_script = is_wrong_script(reply.content or "", self.language)
-                if attempt == tries or reply.tool_calls or (reply.content and not wrong_script):
-                    return reply  # an empty reply, or one in the wrong letters, is not useful: ask again
-                if wrong_script:
-                    fix = f"Your last answer used the wrong letters. {INSTRUCTIONS[self.language]}"
+                wrong_language = is_wrong_language(reply.content or "", self.language)
+                if attempt == tries or reply.tool_calls or (reply.content and not wrong_language):
+                    return reply  # an empty reply, or one in the wrong language, is not useful: ask again
+                if wrong_language:
+                    fix = f"Your last answer was in the wrong language. {INSTRUCTIONS[self.language]}"
                     messages = [*self.messages, {"role": "system", "content": fix}]
             except BadRequestError as error:
                 # Sometimes the model writes a broken tool call and Groq rejects it. Asking again usually works.

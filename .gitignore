@@ -4,3 +4,4 @@ __pycache__/
 .pytest_cache/
 saved_jobs.json
 job_agent.db*
+evals/results.json

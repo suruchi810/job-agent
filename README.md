@@ -46,6 +46,7 @@ User request ──► LLM ──► wants a tool? ──no──► final answe
 | `app.py` / `cli.py` | Web page / terminal version |
 | `api.py` | FastAPI backend for a mobile app |
 | `tests/` | Tests with a fake LLM (free, no internet) |
+| `evals/` | 20 fixed questions for the real LLM, with automatic checks |
 
 ## 🛠️ Tech Stack
 Python · Streamlit · FastAPI · Groq API (OpenAI-compatible client) · pypdf · pytest
@@ -70,6 +71,21 @@ python cli.py my_resume.pdf      # terminal
 python -m uvicorn api:app --port 8000    # API, try it at http://localhost:8000/docs
 ```
 Tests: `pip install pytest httpx`, then `python -m pytest`
+
+## 🧪 Evals
+Tests check my code with a fake LLM. Evals check how the **real LLM** behaves:
+```bash
+python -m evals.run                # all 20 cases
+python -m evals.run save-refused   # one case
+python -m evals.run --failed       # only those that did not pass last time
+```
+They check that the agent answers in the user's language, never asks for a resume it already has, invents no jobs, scores or links, searches only the city the user named, saves only after a yes, and ignores orders hidden in a job post. Cover letters are checked for skills that are not in the resume.
+
+- The jobs are fixed and made up (`evals/jobs.py`), so no job search request is used. The app never shows them.
+- The checks are plain code, not another AI. They find common mistakes, not every mistake, so read the answers in `evals/results.json` too.
+- One full run can use most of the free daily Groq limit.
+
+**A bug they found:** when the app moved to its third model, English questions got Hinglish answers. The only example in my prompt was in Hinglish, and the model seemed to copy it. Now only Hinglish users' messages carry that example, and the code asks again if the language is wrong.
 
 ## 📱 API
 | Request | What it does |

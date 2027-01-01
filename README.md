@@ -40,6 +40,7 @@ User request ──► LLM ──► wants a tool? ──no──► final answe
 | `tools.py` | The tools, and the descriptions the LLM reads |
 | `job_search.py` | Gets real jobs from the JSearch API and removes those from other cities |
 | `cover_letter.py` | Writes a cover letter for a saved job |
+| `voice.py` | Turns a voice recording into text (Whisper on Groq) |
 | `language.py` | Finds the user's language (English, Hinglish or Hindi) and checks the answer |
 | `analyzer.py` | Resume scoring, reused from my Resume Analyzer project |
 | `database.py` | Accounts, login tokens and saved jobs (SQLite) |
@@ -100,6 +101,7 @@ They check that the agent answers in the user's language, never asks for a resum
 | `GET /chats/{id}` | Status, steps so far, and any approval question |
 | `POST /chats/{id}/approval` | Answer Yes or No |
 | `POST /chats/{id}/retry` | Continue after an error |
+| `POST /transcribe` | Turn a voice recording into text |
 | `GET /locations`, `PUT /locations` | The places to search, in order |
 | `GET /saved-jobs`, `DELETE /saved-jobs/{id}` | The user's saved jobs, remove one |
 | `PATCH /saved-jobs/{id}` | Change the status or the cover letter |

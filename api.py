@@ -24,7 +24,7 @@ from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException, UploadFile
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from openai import OpenAIError
+from openai import BadRequestError, OpenAIError, RateLimitError
 from pydantic import BaseModel, Field
 
 import database
@@ -34,6 +34,7 @@ from cover_letter import write_cover_letter
 from job_search import JobSearch
 from models import MODELS, DailyLimitError
 from tools import DEFAULT_PLACES, TOOL_SCHEMAS, ToolError, Toolbox
+from voice import transcribe
 
 FOLDER = Path(__file__).parent
 SAMPLE_RESUME = FOLDER / "sample" / "sample_resume.pdf"
@@ -44,12 +45,16 @@ MAX_OPEN_CHATS = 3  # per user, kept in memory; the others are read from the dat
 MAX_WRONG_LOGINS = 5
 LOGIN_WAIT_SECONDS = 5 * 60
 MAX_LOCATIONS = 5  # each place can use one of the 200 free job searches a month
+MAX_AUDIO_BYTES = 5 * 1024 * 1024  # the app stops after one minute, which is about 1 MB
+AUDIO_TYPES = {".m4a", ".mp4", ".webm", ".ogg", ".wav"}
+RECORDINGS_PER_HOUR = 40  # per user, because all users share one free Whisper limit
 
 database.create_tables()
 app = FastAPI(title="Job Agent API")
 chats = {}         # chat id -> Chat, only the open ones
 open_lock = threading.Lock()
 wrong_logins = {}  # email -> times of recent wrong logins
+recordings = {}    # user id -> times of recent voice recordings
 
 
 class Account(BaseModel):
@@ -327,6 +332,35 @@ def retry(chat: Chat = Depends(get_chat)):
     """Continue after an error, for example when the internet was down."""
     chat.start("failed", lambda: None)
     return chat.view()
+
+
+# ---------- Voice ----------
+@app.post("/transcribe")
+def transcribe_voice(audio: UploadFile, user_id: int = Depends(current_user)):
+    """Voice typing: a recording in, its text out. Nothing is saved, and the agent does not see it yet."""
+    file_type = Path(audio.filename or "").suffix.lower()
+    data = audio.file.read(MAX_AUDIO_BYTES + 1)
+    if file_type not in AUDIO_TYPES or not data:
+        raise HTTPException(400, "Could not read that recording.")
+    if len(data) > MAX_AUDIO_BYTES:
+        raise HTTPException(413, "The recording is too long.")
+    recent = [t for t in recordings.get(user_id, []) if t > time.time() - 60 * 60]
+    if len(recent) >= RECORDINGS_PER_HOUR:
+        raise HTTPException(429, "Too many recordings. Please type, or try again later.")
+    recordings[user_id] = [*recent, time.time()]
+    try:
+        text = transcribe(data, f"voice{file_type}", read_secrets()["GROQ_API_KEY"])
+    except RateLimitError:
+        raise HTTPException(503, "Voice typing is busy now. Please type, or try again later.")
+    except BadRequestError as error:
+        print(f"Voice error: {error}")  # details stay on the server
+        raise HTTPException(400, "Could not read that recording. Please speak a little longer.")
+    except OpenAIError as error:
+        print(f"Voice error: {error}")
+        raise HTTPException(502, "Voice typing did not work this time. Please try again.")
+    if not text:
+        raise HTTPException(400, "I could not hear anything. Please try again.")
+    return {"text": text}
 
 
 @app.get("/saved-jobs")

@@ -8,6 +8,7 @@ from openai import OpenAIError
 
 from agent import JobAgent
 from analyzer import extract_text_from_pdf
+from job_search import JobSearch
 from models import MODELS, DailyLimitError
 from tools import TOOL_SCHEMAS, Toolbox
 
@@ -24,6 +25,9 @@ def show_steps(agent):
             if step["type"] == "tool":
                 print(f"  [tool] {step['name']}({json.dumps(step['input'], ensure_ascii=False)})")
                 print(f"         -> {json.dumps(step['output'], ensure_ascii=False)[:150]}")
+                if "match_score" in step["output"]:
+                    job = agent.toolbox.jobs[step["output"]["job_id"]]
+                    print(f"         {job['title']}, {job['company']}: {job['apply_link']}")
             elif step["type"] == "approval":
                 reply = input(f"  Allow {step['name']} {step['input']}? (y/n): ")
                 agent.decide(reply.strip().lower() in ("y", "yes", "haan"))
@@ -38,7 +42,8 @@ def main():
     api_key = secrets["GROQ_API_KEY"]
     resume_path = sys.argv[1] if len(sys.argv) > 1 else FOLDER / "sample" / "sample_resume.pdf"
     resume = extract_text_from_pdf(resume_path)
-    agent = JobAgent(Toolbox(resume, api_key, MODEL), TOOL_SCHEMAS, api_key, MODEL)
+    toolbox = Toolbox(resume, api_key, MODEL, JobSearch(secrets.get("JSEARCH_API_KEY")))
+    agent = JobAgent(toolbox, TOOL_SCHEMAS, api_key, MODEL)
 
     print(f"Job agent ready. Resume: {resume_path}\nType 'exit' to stop.\n")
     while True:

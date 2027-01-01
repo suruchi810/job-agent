@@ -1,19 +1,23 @@
 # 🧭 Job Agent (Python backend)
 
-An AI agent that reads your resume, searches jobs, scores the best ones and saves the one you approve. The agent loop is written **from scratch in Python, without a framework**.
-
-> The jobs in `jobs.json` are made-up demo data.
+An AI agent that reads your resume, searches real jobs in India, scores the best ones and saves the one you approve. The agent loop is written **from scratch in Python, without a framework**.
 
 **React website for this agent:** [job-agent-web](https://github.com/suruchi810/job-agent-web)
 
 ## ✨ Features
 - 🧠 **The LLM decides** which tool to use and when; greetings use no tool at all
+- 🌐 **Real, current jobs** from public job sites, with a link to apply
+- 📍 **Your locations, your order**: each user adds, removes and orders their own places (at the start: Bhilai, Raipur, India)
+- 🚫 **No misleading results**: if there is no job in the city you asked for, the agent says so and shows nothing else
 - 🔧 **Four tools**: read resume, search jobs, score a job, save a job
 - 👀 **Every step is visible**: tool name, input and output
 - ✋ **Human approval** before anything is saved
 - 🛡️ **Guardrails**: a limit on LLM calls, and errors go back to the agent so it can recover
 - 🔁 **Model fallback**: when one model reaches its free daily limit, the agent moves to the next
 - 🔐 **Accounts**: each user has their own login, chats, saved jobs and daily message limit
+- 📌 **Application tracker**: save a job and follow it from Saved to Applied, Interview and Offer
+- ✉️ **Cover letters** written from your resume: one AI step writes, a second one removes claims that are not in the resume
+- 💾 **Saved chats and resume**: they are still there after a refresh, a new login or a server restart
 - 💻 Web page (Streamlit) and terminal version
 
 ## 🏗️ How It Works
@@ -34,6 +38,9 @@ User request ──► LLM ──► wants a tool? ──no──► final answe
 | `agent.py` | The agent loop, approval and guardrails |
 | `models.py` | Moves to another model when one reaches its free daily limit |
 | `tools.py` | The tools, and the descriptions the LLM reads |
+| `job_search.py` | Gets real jobs from the JSearch API and removes those from other cities |
+| `cover_letter.py` | Writes a cover letter for a saved job |
+| `language.py` | Finds the user's language (English, Hinglish or Hindi) and checks the answer |
 | `analyzer.py` | Resume scoring, reused from my Resume Analyzer project |
 | `database.py` | Accounts, login tokens and saved jobs (SQLite) |
 | `app.py` / `cli.py` | Web page / terminal version |
@@ -53,7 +60,8 @@ pip install -r requirements.txt
 ```
 Create `.streamlit/secrets.toml`:
 ```toml
-GROQ_API_KEY = "your-groq-key"      # free at https://console.groq.com
+GROQ_API_KEY = "your-groq-key"         # free at https://console.groq.com
+JSEARCH_API_KEY = "your-jsearch-key"   # free at https://app.openwebninja.com/api/jsearch
 ```
 Run:
 ```bash
@@ -69,20 +77,29 @@ Tests: `pip install pytest httpx`, then `python -m pytest`
 | `POST /signup` | Create an account (name, email, password) and get a login token |
 | `POST /login` | Get a login token |
 | `POST /logout` | End the login |
-| `POST /chats` | Start a chat (optional resume PDF) |
+| `GET /resume`, `POST /resume`, `DELETE /resume` | The user's saved resume |
+| `POST /chats` | Start a chat with the saved resume, or the sample |
+| `GET /chats`, `DELETE /chats/{id}` | List the saved chats, delete one |
 | `POST /chats/{id}/messages` | Send a message; the agent works in the background |
 | `GET /chats/{id}` | Status, steps so far, and any approval question |
 | `POST /chats/{id}/approval` | Answer Yes or No |
 | `POST /chats/{id}/retry` | Continue after an error |
-| `GET /saved-jobs` | The user's saved jobs |
+| `GET /locations`, `PUT /locations` | The places to search, in order |
+| `GET /saved-jobs`, `DELETE /saved-jobs/{id}` | The user's saved jobs, remove one |
+| `PATCH /saved-jobs/{id}` | Change the status or the cover letter |
+| `POST /saved-jobs/{id}/cover-letter` | Write a cover letter with AI |
+| `POST /chats/{id}/jobs/{job_id}/save` | Save a job without the AI |
 
 Every request except signup and login needs the header `Authorization: Bearer <token>`.
 
 **How accounts are protected:** passwords are stored only as scrypt hashes, tokens only as SHA-256 hashes, and every query for saved jobs includes the user's id. After 5 wrong passwords, login for that email pauses for 5 minutes.
 
 ## ⚠️ Limits
+- The free JSearch plan has 200 searches a month. The app keeps results for 6 hours and allows 2 searches per question. Each place it looks in uses one request.
+- Jobs come from other websites, so a job may already be closed. Small cities have few online job posts.
 - Emails are not verified and there is no "forgot password" yet.
-- Chats are kept in memory, so they are lost when the API restarts. Accounts and saved jobs are kept.
+- The resume text and the chats are stored in the database as normal text, not encrypted. Deleting the resume also deletes the chats and cover letters made from it.
+- A cover letter can still contain a mistake, so read it before you send it.
 - Put the API online only behind HTTPS, so passwords and tokens are encrypted on the way.
 - The Streamlit and terminal versions have no login and share one local file, so use them only on your own computer.
 - The free Groq plan allowed 100 requests a day per model when I checked, and one job search uses about 8.

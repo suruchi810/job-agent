@@ -9,6 +9,7 @@ from openai import BadRequestError
 import agent as agent_module
 import tools
 from agent import JobAgent
+from language import find_language
 from tools import TOOL_SCHEMAS, FileJobs, Toolbox
 
 
@@ -27,6 +28,9 @@ class FakeLLM:
         return NS(choices=[NS(message=reply)])
 
 
+PYTHON = {"role": "python", "location": "Bhilai"}
+
+
 def say(text):
     return NS(content=text, tool_calls=None)
 
@@ -42,7 +46,21 @@ def use(*calls):
 def box(tmp_path, monkeypatch):
     report = {"match_score": 80, "verdict": "Good match", "matching_skills": ["Python"], "missing_skills": []}
     monkeypatch.setattr(tools, "analyze_resume", lambda *args: report)
-    return Toolbox("Skills: Python", "key", "model", FileJobs(tmp_path / "saved.json"))
+    return Toolbox("Skills: Python", "key", "model", FakeSearch(), FileJobs(tmp_path / "saved.json"))
+
+
+class FakeSearch:
+    """Two jobs for every search."""
+
+    def __init__(self):
+        self.jobs = [{
+            "uid": f"real-{n}", "title": f"Python Developer {n}", "company": f"Company {n}", "location": "Bhilai",
+            "remote": False, "experience": "Fresher", "skills": ["Python"], "posted": "2 days ago", "source": "LinkedIn",
+            "apply_link": f"https://jobs.example/{n}", "description": "Write Python.",
+        } for n in (1, 2)]
+
+    def search(self, role, location):
+        return self.jobs
 
 
 def make_agent(box, *replies):
@@ -52,41 +70,68 @@ def make_agent(box, *replies):
     return agent, llm
 
 
-def ids(result):
-    return [job["id"] for job in result["jobs"]]
-
-
 # ---------- Tools ----------
-def test_search_ignores_capitals_and_filler_words(box):
-    assert ids(box.search_jobs("react native")) == ["J1", "J3", "J10"]
-    assert ids(box.search_jobs("React Native jobs")) == ["J1", "J3", "J10"]
+def test_search_gives_short_ids_that_stay_the_same(box):
+    jobs = box.search_jobs("python", "Bhilai")["jobs"]
+    assert [job["id"] for job in jobs] == ["J1", "J2"] and jobs[0]["company"] == "Company 1"
+    assert [job["id"] for job in box.search_jobs("python again", "Bhilai")["jobs"]] == ["J1", "J2"]
+    assert "description" not in jobs[0]
 
 
-def test_search_uses_whole_words(box):
-    assert ids(box.search_jobs("java")) == ["J8"]  # not JavaScript
+def test_no_jobs_shows_nothing(box):
+    box.job_search.jobs = []
+    result = box.search_jobs("plumber", "Bhilai")
+    assert result["jobs"] == [] and "No current plumber jobs found in Bhilai" in result["note"]
 
 
-def test_search_by_location(box):
-    assert ids(box.search_jobs("Bhilai")) == ["J2", "J4", "J6", "J9"]
-    assert ids(box.search_jobs("python raipur")) == ["J5"]
+def test_places_are_searched_in_order(box):
+    asked = []
+    found = {"Bhilai": [], "Raipur": ["r1"], "India": ["r1", "i1", "i2"]}
+    job = box.job_search.jobs[0]
+
+    def search(role, place):
+        asked.append(place)
+        return [{**job, "uid": uid, "title": uid} for uid in found[place]]
+
+    box.job_search.search = search
+    result = box.search_jobs("python", "Any")
+    assert [job["title"] for job in result["jobs"]] == ["r1", "i1", "i2"]  # Raipur first, and listed once
+    assert result["searched"] == {"Bhilai": 0, "Raipur": 1, "India": 2}
+    assert [job["place"] for job in result["jobs"]] == ["Raipur", "India", "India"]
+
+    found["Bhilai"], asked[:] = ["b1", "b2", "b3", "b4", "b5"], []
+    assert box.search_jobs("python", "any")["searched"] == {"Bhilai": 5} and asked == ["Bhilai"]
 
 
-def test_search_falls_back_to_some_words(box):
-    result = box.search_jobs("langgraph wizard")
-    assert result["match_type"] == "some words only" and ids(result) == ["J7"]
+def test_the_users_own_places_are_used(box):
+    asked = []
+    box.job_search.search = lambda role, place: asked.append(place) or []
+    box.get_places = lambda: ["Pune", "Nagpur"]
+    assert "Pune, Nagpur" in box.search_jobs("python", "Any")["note"] and asked == ["Pune", "Nagpur"]
 
 
-def test_search_nothing_found_and_empty(box):
-    assert box.search_jobs("plumber")["jobs"] == []
-    assert "error" in box.run("search_jobs", {"keyword": "jobs"})
+def test_a_named_place_is_the_only_one_searched(box):
+    asked = []
+    box.job_search.search = lambda role, place: asked.append(place) or []
+    assert box.search_jobs("python", "Bhilai")["jobs"] == [] and asked == ["Bhilai"]
+
+
+def test_searches_are_limited_per_question(box):
+    for _ in range(tools.MAX_SEARCHES):
+        assert "jobs" in box.run("search_jobs", {"role": "python", "location": "India"})
+    assert "error" in box.run("search_jobs", {"role": "python", "location": "India"})
+    box.new_question()
+    assert "jobs" in box.run("search_jobs", {"role": "python", "location": "India"})
 
 
 def test_wrong_tool_id_or_input_becomes_error(box):
-    for name, args in [("fly", {}), ("match_score", {"job_id": "J99"}), ("match_score", {"wrong": 1})]:
+    for name, args in [("fly", {}), ("match_score", {"job_id": "J99"}), ("match_score", {"wrong": 1}),
+                       ("search_jobs", {"role": " ", "location": "India"})]:
         assert "error" in box.run(name, args)
 
 
 def test_save_needs_score_and_skips_duplicates(box):
+    box.search_jobs("python", "Bhilai")
     request = {"job_id": "J2", "reason": "fits"}
     assert "error" in box.run("save_job", request)
     box.match_score("j2")
@@ -94,6 +139,7 @@ def test_save_needs_score_and_skips_duplicates(box):
     assert box.run("save_job", request)["status"] == "already saved"
     saved = box.saved_jobs.load()
     assert len(saved) == 1 and saved[0]["score"] == 80
+    assert saved[0]["id"] == "real-2" and saved[0]["apply_link"] == "https://jobs.example/2"
 
 
 # ---------- Agent loop ----------
@@ -103,15 +149,23 @@ def test_greeting_uses_no_tool(box):
 
 
 def test_tool_results_go_back_to_llm(box):
-    agent, llm = make_agent(box, use(("read_resume", {}), ("search_jobs", {"keyword": "python"})), say("done"))
+    agent, llm = make_agent(box, use(("read_resume", {}), ("search_jobs", PYTHON)), say("done"))
     assert [step["type"] for step in agent.run()] == ["tool", "tool", "answer"]
     last = llm.sent[1]
     assert [m["role"] for m in last[-3:]] == ["assistant", "tool", "tool"]
     assert [m["tool_call_id"] for m in last[-2:]] == ["c0", "c1"]
 
 
+def test_links_go_to_the_app_but_not_to_the_llm(box):
+    agent, llm = make_agent(box, use(("search_jobs", PYTHON)), say("done"))
+    steps = list(agent.run())
+    assert steps[0]["output"]["jobs"][0]["apply_link"] == "https://jobs.example/1"
+    assert "jobs.example" not in json.dumps(llm.sent) and "real-1" not in json.dumps(llm.sent)
+
+
 @pytest.mark.parametrize("approved", [True, False])
 def test_saving_waits_for_the_user(box, approved):
+    box.search_jobs("python", "Bhilai")
     box.match_score("J2")
     agent, _ = make_agent(box, use(("save_job", {"job_id": "J2", "reason": "fits"})), say("ok"))
     assert [step["type"] for step in agent.run()] == ["approval"]
@@ -124,6 +178,7 @@ def test_saving_waits_for_the_user(box, approved):
 
 
 def test_each_save_needs_its_own_approval(box):
+    box.search_jobs("python", "Bhilai")
     save = lambda job_id: ("save_job", {"job_id": job_id, "reason": "fits"})
     agent, _ = make_agent(box, use(save("J1"), save("J2")), say("ok"))
     list(agent.run())
@@ -138,7 +193,7 @@ def test_bad_json_input_does_not_crash(box):
 
 
 def test_endless_loop_is_stopped(box):
-    agent, llm = make_agent(box, use(("search_jobs", {"keyword": "python"})))
+    agent, llm = make_agent(box, use(("search_jobs", PYTHON)))
     steps = list(agent.run())
     assert len(llm.sent) == agent_module.MAX_LLM_CALLS
     assert "stopped" in steps[-1]["text"]
@@ -169,6 +224,36 @@ def test_empty_reply_is_retried(box):
     assert len(llm.sent) == 2
 
 
+def test_answer_in_the_wrong_letters_is_asked_again(box):
+    agent, llm = make_agent(box, say("कृपया अपना रिज़्यूमे भेजें"), say("Here is your job"))  # the question is "hello"
+    assert list(agent.run())[-1]["text"] == "Here is your job"
+    assert "wrong letters" in llm.sent[1][-1]["content"]
+    assert "wrong letters" not in json.dumps(agent.messages)  # the correction does not stay in the chat
+
+
+def test_hindi_answer_is_fine_for_a_hindi_question(box):
+    agent, llm = make_agent(box, say("नमस्ते"))
+    agent.ask("मेरे लिए नौकरी ढूँढो")
+    assert list(agent.run())[-1]["text"] == "नमस्ते" and len(llm.sent) == 1
+
+
+@pytest.mark.parametrize("text, language", [
+    ("find best job for me", "English"), ("Which Python jobs are there in Raipur?", "English"), ("hi", "English"),
+    ("Do you have a job for me to do?", "English"), ("Mere resume ke liye best job dhoondo", "Hinglish"),
+    ("python ki job btao", "Hinglish"), ("मेरे लिए job ढूँढो", "Hindi"),
+])
+def test_language_is_found(text, language):
+    assert find_language(text) == language
+
+
+def test_the_llm_is_told_about_language_and_resume(box):
+    agent, llm = make_agent(box, say("ok"))
+    agent.ask("mere liye job dhoondo")
+    list(agent.run())
+    reminder = llm.sent[0][-1]["content"]
+    assert "Hinglish" in reminder and "already uploaded" in reminder
+
+
 def test_always_empty_reply_gives_a_message(box):
     agent, llm = make_agent(box, say(""))
     assert "try again" in list(agent.run())[-1]["text"]
@@ -176,6 +261,7 @@ def test_always_empty_reply_gives_a_message(box):
 
 
 def test_daily_limit_during_a_tool_can_be_continued(box, monkeypatch):
+    box.search_jobs("python", "Bhilai")
     agent, _ = make_agent(box, use(("match_score", {"job_id": "J2"})), say("done"))
     works = tools.analyze_resume
 
@@ -190,6 +276,7 @@ def test_daily_limit_during_a_tool_can_be_continued(box, monkeypatch):
 
 
 def test_technical_ai_errors_are_hidden(box, monkeypatch):
+    box.search_jobs("python", "Bhilai")
     def broken(*args):
         raise bad_request("secret organization id")
 

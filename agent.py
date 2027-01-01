@@ -10,19 +10,31 @@ import json
 
 from openai import BadRequestError, OpenAI
 
+from language import INSTRUCTIONS, find_language, is_wrong_script
 from models import call_with_fallback
 
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 MAX_LLM_CALLS = 12               # guardrail: stops an endless loop
 BROKEN_OUTPUT_SIGNS = ("tool_use_failed", "failed_generation")  # found in Groq's error messages
 NEEDS_APPROVAL = {"save_job"}    # guardrail: tools that change something need a human "yes"
+HIDDEN_FROM_LLM = ("apply_link", "uid")  # guardrail: only the app uses these, so the LLM cannot change or invent a link
 
 SYSTEM_PROMPT = """You are a job-hunt agent. You help the user find jobs that fit their resume.
 
 Rules:
 - Use tools only when they are needed. Answer greetings and general questions directly.
-- To recommend jobs: read the resume, search with 2 or 3 different short keywords based on its skills, score the 3 most
-  promising jobs, then compare the scores. Never pick a "best" job after scoring only one, unless only one was found.
+- The user's resume is already uploaded in the app. Never ask for it: call read_resume to read it.
+- To recommend jobs: read the resume, search once or twice for roles that fit its skills, score up to 3 promising jobs,
+  then compare the scores. Never pick a "best" job after scoring only one, unless only one was found.
+- Choose jobs to score whose experience fits the resume. Do not pick senior jobs for a beginner if others were found.
+- Location: if the user names no place, search with "Any". It uses the user's own list of places. "searched" shows
+  these places in the user's order, with the number of jobs in each. When scores are close, prefer the earlier place.
+  Always say in which city the best job is. If the first place had no jobs, say so.
+- The jobs are real. If a search returns no jobs, say clearly that none were found there. Do not name or describe
+  any other job. If the user named a place, do not search another place by yourself: ask first.
+- If every score is below 40, say honestly that the match is weak, but still name the best job and its missing skills.
+  Do not save such a job unless the user then asks for it.
+- The app lists every job found, by place, with an "Apply" link. So do not write links and do not repeat the whole list.
 - Save a job only if the user asked you to save, and only after scoring it.
 - If the user already asked you to save, call save_job directly. Do not ask for permission in text: the app shows its
   own yes/no question when you call save_job.
@@ -40,6 +52,8 @@ Language (very important):
 - If the user writes English, answer in English. If the user writes Devanagari, answer in Devanagari.
 """
 
+RESUME_REMINDER = "The resume is already uploaded. If you need it, call read_resume. Do not ask the user for it."
+
 
 class JobAgent:
     def __init__(self, toolbox, tool_schemas, api_key, model, client=None):
@@ -51,13 +65,29 @@ class JobAgent:
         self.waiting_calls = []  # tools the LLM asked for that have not run yet
         self.decision = None     # the user's yes/no for the tool waiting for approval
         self.llm_calls = 0
+        self.language = "English"  # of the latest user message
+
+    def state(self):
+        """Everything needed to continue this chat later. It contains only JSON types."""
+        fields = ("messages", "waiting_calls", "decision", "llm_calls", "language")
+        return {"toolbox": self.toolbox.state(), **{field: getattr(self, field) for field in fields}}
+
+    def load_state(self, state):
+        state = dict(state)
+        self.toolbox.load_state(state.pop("toolbox"))
+        for field, value in state.items():
+            setattr(self, field, value)
+        self.messages[0] = {"role": "system", "content": SYSTEM_PROMPT}  # old chats get the newest rules
 
     def ask(self, text):
         """Start a new user request. Then loop over run()."""
         if self.waiting_calls:
             raise RuntimeError("Answer the approval question first.")
+        self.language = find_language(text)
         self.messages.append({"role": "user", "content": text})
+        self.messages.append({"role": "system", "content": f"{INSTRUCTIONS[self.language]} {RESUME_REMINDER}"})
         self.llm_calls = 0
+        self.toolbox.new_question()
 
     def decide(self, approved):
         """Give the user's yes/no. Then loop over run() again to continue."""
@@ -78,7 +108,7 @@ class JobAgent:
                 self.messages.append({
                     "role": "tool",
                     "tool_call_id": call["id"],
-                    "content": json.dumps(result, ensure_ascii=False),
+                    "content": json.dumps(self._for_llm(result), ensure_ascii=False),
                 })
                 yield {"type": "tool", "name": call["name"], "input": call["input"], "output": result}
 
@@ -100,14 +130,19 @@ class JobAgent:
             self._remember_tool_calls(reply)
 
     def _ask_llm(self, tries=3):
+        messages = self.messages
         for attempt in range(1, tries + 1):
             try:
                 response = call_with_fallback(self.model, lambda model: self.client.chat.completions.create(
-                    model=model, messages=self.messages, tools=self.tool_schemas, temperature=0.2
+                    model=model, messages=messages, tools=self.tool_schemas, temperature=0.2
                 ))
                 reply = response.choices[0].message
-                if reply.content or reply.tool_calls or attempt == tries:
-                    return reply  # an empty reply is not useful, so we ask again
+                wrong_script = is_wrong_script(reply.content or "", self.language)
+                if attempt == tries or reply.tool_calls or (reply.content and not wrong_script):
+                    return reply  # an empty reply, or one in the wrong letters, is not useful: ask again
+                if wrong_script:
+                    fix = f"Your last answer used the wrong letters. {INSTRUCTIONS[self.language]}"
+                    messages = [*self.messages, {"role": "system", "content": fix}]
             except BadRequestError as error:
                 # Sometimes the model writes a broken tool call and Groq rejects it. Asking again usually works.
                 broken_output = any(sign in str(error) for sign in BROKEN_OUTPUT_SIGNS)
@@ -133,6 +168,14 @@ class JobAgent:
                 "function": {"name": call.function.name, "arguments": json.dumps(arguments)},
             })
         self.messages.append({"role": "assistant", "content": reply.content or "", "tool_calls": history})
+
+    @staticmethod
+    def _for_llm(result):
+        """A copy of a tool result without the fields the LLM must not see."""
+        if "jobs" not in result:
+            return result
+        jobs = [{key: value for key, value in job.items() if key not in HIDDEN_FROM_LLM} for job in result["jobs"]]
+        return {**result, "jobs": jobs}
 
     def _run_tool(self, call):
         if call["name"] in NEEDS_APPROVAL and not self.decision:

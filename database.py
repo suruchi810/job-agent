@@ -8,6 +8,7 @@ Safety rules used here:
 """
 import hashlib
 import hmac
+import json
 import secrets
 import sqlite3
 import time
@@ -18,12 +19,15 @@ from pathlib import Path
 DB_FILE = Path(__file__).parent / "job_agent.db"
 SESSION_SECONDS = 30 * 24 * 60 * 60  # log in again after 30 days
 HASH_COST = 2**15                    # higher = slower password guessing
+NOT_SCORED = -1                      # in saved_jobs: the user saved the job before it got a score
+MAX_SAVED_CHATS = 20                 # per user; the oldest ones are deleted
 DAILY_MESSAGES = 10                  # per user, so one person cannot use up the whole Groq limit
 
 TABLES = """
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, salt BLOB NOT NULL, password_hash BLOB NOT NULL,
-    name TEXT NOT NULL DEFAULT ''
+    name TEXT NOT NULL DEFAULT '', locations TEXT NOT NULL DEFAULT '',
+    resume_name TEXT NOT NULL DEFAULT '', resume_text TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), expires_at REAL NOT NULL
@@ -31,13 +35,24 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS saved_jobs (
     user_id INTEGER NOT NULL REFERENCES users(id), id TEXT NOT NULL, title TEXT NOT NULL, location TEXT NOT NULL,
     score INTEGER NOT NULL, reason TEXT NOT NULL, saved_on TEXT NOT NULL,
+    company TEXT NOT NULL DEFAULT '', apply_link TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT '', cover_letter TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (user_id, id)
+);
+CREATE TABLE IF NOT EXISTS chats (
+    id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), title TEXT NOT NULL DEFAULT '',
+    resume_text TEXT NOT NULL, own_resume INTEGER NOT NULL, state TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS daily_usage (
     user_id INTEGER NOT NULL REFERENCES users(id), day TEXT NOT NULL, messages INTEGER NOT NULL,
     PRIMARY KEY (user_id, day)
 );
 """
+
+# Columns added after the first version: (table, column)
+NEW_COLUMNS = [("users", "name"), ("users", "locations"), ("users", "resume_name"),
+               ("users", "resume_text"), ("saved_jobs", "company"), ("saved_jobs", "apply_link"),
+               ("saved_jobs", "description"), ("saved_jobs", "status"), ("saved_jobs", "cover_letter")]
 
 
 @contextmanager
@@ -55,9 +70,10 @@ def connect():
 def create_tables():
     with connect() as db:
         db.executescript(TABLES)
-        # A database made by an older version has no name column. Add it without losing any data.
-        if "name" not in {row["name"] for row in db.execute("PRAGMA table_info(users)")}:
-            db.execute("ALTER TABLE users ADD COLUMN name TEXT NOT NULL DEFAULT ''")
+        # A database made by an older version misses some columns. Add them without losing any data.
+        for table, column in NEW_COLUMNS:
+            if column not in {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
 
 
 # ---------- Accounts ----------
@@ -100,6 +116,18 @@ def get_name(user_id):
         return db.execute("SELECT name FROM users WHERE id = ?", (user_id,)).fetchone()["name"]
 
 
+def get_locations(user_id):
+    """The places this user wants jobs from, in order. An empty list means: not chosen yet."""
+    with connect() as db:
+        text = db.execute("SELECT locations FROM users WHERE id = ?", (user_id,)).fetchone()["locations"]
+    return json.loads(text) if text else []
+
+
+def set_locations(user_id, locations):
+    with connect() as db:
+        db.execute("UPDATE users SET locations = ? WHERE id = ?", (json.dumps(locations, ensure_ascii=False), user_id))
+
+
 def create_session(user_id):
     """Log in: returns a random token. The website sends it with every request."""
     token = secrets.token_urlsafe(32)
@@ -134,6 +162,73 @@ def use_daily_message(user_id):
     return changed == 1
 
 
+# ---------- Resume ----------
+def get_resume(user_id):
+    """The saved resume as {"name", "text"}, or None. We keep only its text, not the PDF file."""
+    with connect() as db:
+        row = db.execute("SELECT resume_name, resume_text FROM users WHERE id = ?", (user_id,)).fetchone()
+    return {"name": row["resume_name"], "text": row["resume_text"]} if row["resume_text"] else None
+
+
+def set_resume(user_id, name, text):
+    with connect() as db:
+        db.execute("UPDATE users SET resume_name = ?, resume_text = ? WHERE id = ?", (name, text, user_id))
+
+
+def delete_resume(user_id):
+    """Delete the resume, and the chats and cover letters made from it, because they contain its details."""
+    with connect() as db:
+        db.execute("UPDATE users SET resume_name = '', resume_text = '' WHERE id = ?", (user_id,))
+        db.execute("DELETE FROM chats WHERE user_id = ? AND own_resume = 1", (user_id,))
+        db.execute("UPDATE saved_jobs SET cover_letter = '' WHERE user_id = ?", (user_id,))
+
+
+# ---------- Chats ----------
+def add_chat(chat_id, user_id, resume_text, own_resume):
+    with connect() as db:
+        db.execute(
+            "INSERT INTO chats (id, user_id, resume_text, own_resume, updated_at) VALUES (?, ?, ?, ?, ?)",
+            (chat_id, user_id, resume_text, own_resume, time.time()),
+        )
+        db.execute(
+            """DELETE FROM chats WHERE user_id = ? AND id NOT IN
+               (SELECT id FROM chats WHERE user_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT ?)""",
+            (user_id, user_id, MAX_SAVED_CHATS),
+        )
+
+
+def save_chat(chat_id, title, state):
+    """Only updates. So a chat the user deleted while the agent was working does not come back."""
+    with connect() as db:
+        db.execute(
+            "UPDATE chats SET title = ?, state = ?, updated_at = ? WHERE id = ?",
+            (title, json.dumps(state, ensure_ascii=False), time.time(), chat_id),
+        )
+
+
+def get_chat(chat_id, user_id):
+    """Returns {"resume_text", "state"}, or None if this user has no such chat."""
+    with connect() as db:
+        row = db.execute(
+            "SELECT resume_text, state FROM chats WHERE id = ? AND user_id = ?", (chat_id, user_id)
+        ).fetchone()
+    return {"resume_text": row["resume_text"], "state": json.loads(row["state"] or "null")} if row else None
+
+
+def list_chats(user_id):
+    """Chats with at least one message, newest first."""
+    with connect() as db:
+        rows = db.execute(
+            "SELECT id, title FROM chats WHERE user_id = ? AND title != '' ORDER BY updated_at DESC", (user_id,)
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def delete_chat(chat_id, user_id):
+    with connect() as db:
+        db.execute("DELETE FROM chats WHERE id = ? AND user_id = ?", (chat_id, user_id))
+
+
 # ---------- Saved jobs ----------
 class UserJobs:
     """One user's saved jobs. It has the same load() and add() as FileJobs in tools.py."""
@@ -144,17 +239,44 @@ class UserJobs:
     def load(self):
         with connect() as db:
             rows = db.execute(
-                "SELECT id, title, location, score, reason, saved_on FROM saved_jobs WHERE user_id = ? ORDER BY rowid",
+                """SELECT id, title, company, location, apply_link, score, reason, saved_on, cover_letter,
+                   CASE status WHEN '' THEN 'Saved' ELSE status END AS status
+                   FROM saved_jobs WHERE user_id = ? ORDER BY rowid""",
                 (self.user_id,),
             ).fetchall()
-        return [dict(row) for row in rows]
+        return [{**dict(row), "score": None if row["score"] == NOT_SCORED else row["score"]} for row in rows]
 
     def add(self, job):
         """Returns False if this user already saved the job."""
         with connect() as db:
             added = db.execute(
-                """INSERT OR IGNORE INTO saved_jobs (user_id, id, title, location, score, reason, saved_on)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (self.user_id, job["id"], job["title"], job["location"], job["score"], job["reason"], job["saved_on"]),
+                """INSERT OR IGNORE INTO saved_jobs
+                   (user_id, id, title, company, location, apply_link, score, reason, saved_on, description)
+                   VALUES (:user_id, :id, :title, :company, :location, :apply_link, :score, :reason, :saved_on,
+                           :description)""",
+                {"user_id": self.user_id, **job, "score": NOT_SCORED if job["score"] is None else job["score"]},
             ).rowcount
         return added == 1
+
+    def get(self, job_id):
+        """One job with its description, for the cover letter. None if this user has not saved it."""
+        with connect() as db:
+            row = db.execute(
+                "SELECT title, company, location, description FROM saved_jobs WHERE user_id = ? AND id = ?",
+                (self.user_id, job_id),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def set_status(self, job_id, status):
+        self._update("status", job_id, status)
+
+    def set_cover_letter(self, job_id, text):
+        self._update("cover_letter", job_id, text)
+
+    def _update(self, column, job_id, value):  # column is always one of our own two names, never user input
+        with connect() as db:
+            db.execute(f"UPDATE saved_jobs SET {column} = ? WHERE user_id = ? AND id = ?", (value, self.user_id, job_id))
+
+    def remove(self, job_id):
+        with connect() as db:
+            db.execute("DELETE FROM saved_jobs WHERE user_id = ? AND id = ?", (self.user_id, job_id))

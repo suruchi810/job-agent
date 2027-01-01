@@ -20,28 +20,35 @@ import unicodedata
 import uuid
 from io import BytesIO
 from pathlib import Path
+from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException, UploadFile
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from openai import OpenAIError
 from pydantic import BaseModel, Field
 
 import database
 from agent import JobAgent
 from analyzer import extract_text_from_pdf
+from cover_letter import write_cover_letter
+from job_search import JobSearch
 from models import MODELS, DailyLimitError
-from tools import TOOL_SCHEMAS, Toolbox
+from tools import DEFAULT_PLACES, TOOL_SCHEMAS, ToolError, Toolbox
 
 FOLDER = Path(__file__).parent
 SAMPLE_RESUME = FOLDER / "sample" / "sample_resume.pdf"
 MODEL = MODELS[0]
 MAX_PDF_BYTES = 5 * 1024 * 1024
-MAX_CHATS_PER_USER = 3  # chats live in memory, so a user's oldest one is dropped after this
+MAX_RESUME_CHARS = 15000
+MAX_OPEN_CHATS = 3  # per user, kept in memory; the others are read from the database when needed
 MAX_WRONG_LOGINS = 5
 LOGIN_WAIT_SECONDS = 5 * 60
+MAX_LOCATIONS = 5  # each place can use one of the 200 free job searches a month
 
 database.create_tables()
 app = FastAPI(title="Job Agent API")
-chats = {}         # chat id -> Chat
+chats = {}         # chat id -> Chat, only the open ones
+open_lock = threading.Lock()
 wrong_logins = {}  # email -> times of recent wrong logins
 
 
@@ -52,6 +59,16 @@ class Account(BaseModel):
 
 class NewAccount(Account):
     name: str = Field(max_length=80)
+
+
+class Locations(BaseModel):
+    locations: list[str] = Field(max_length=20)
+
+
+class JobChange(BaseModel):
+    """What the user may change in a saved job. A missing field stays as it is."""
+    status: Literal["Saved", "Applied", "Interview", "Offer", "Rejected"] | None = None
+    cover_letter: str | None = Field(default=None, min_length=1, max_length=5000)
 
 
 class Message(BaseModel):
@@ -65,7 +82,8 @@ class Approval(BaseModel):
 class Chat:
     """One conversation: an agent, its steps so far, and what it is doing now."""
 
-    def __init__(self, user_id, agent):
+    def __init__(self, chat_id, user_id, agent):
+        self.id = chat_id
         self.user_id = user_id
         self.agent = agent
         self.status = "ready"
@@ -83,6 +101,7 @@ class Chat:
             self.approval = None
             self.error = None
             self.status = "working"
+            self._save("working")
         threading.Thread(target=self._work, daemon=True).start()
 
     def _work(self):
@@ -94,6 +113,7 @@ class Chat:
                     next_status = "waiting_approval"
                 else:
                     self.steps.append(step)
+                    self._save("working")
         except DailyLimitError as error:
             self.error = str(error)
             next_status = "failed"
@@ -101,7 +121,26 @@ class Chat:
             print(f"Agent error: {error}")  # details stay on the server
             self.error = "Something went wrong. Wait a few seconds, then continue from the same step."
             next_status = "failed"
-        self.status = next_status
+        try:
+            self._save(next_status)
+        finally:
+            self.status = next_status  # last, so nobody can start the agent again before we have saved
+
+    def _save(self, status):
+        """Write the chat to the database, so it survives a refresh, a new login and a server restart."""
+        title = next((step["text"][:80] for step in self.steps if step["type"] == "user"), "")
+        database.save_chat(self.id, title, {
+            "status": status, "steps": self.steps, "approval": self.approval, "error": self.error,
+            "agent": self.agent.state(),
+        })
+
+    def load(self, state):
+        self.steps, self.approval, self.error = state["steps"], state["approval"], state["error"]
+        self.status = state["status"]
+        self.agent.load_state(state["agent"])
+        if self.status == "working":  # the server stopped in the middle of the work
+            self.status = "failed"
+            self.error = "The server restarted while the agent was working."
 
     def view(self):
         return {"status": self.status, "steps": list(self.steps), "approval": self.approval, "error": self.error}
@@ -180,42 +219,83 @@ def log_out(token: str = Depends(read_token)):
 
 
 # ---------- Chats ----------
+def read_secrets():
+    return tomllib.loads((FOLDER / ".streamlit" / "secrets.toml").read_text(encoding="utf-8"))
+
+
+def count_message(user_id):
+    """Everything that uses the AI counts, so one person cannot use up the whole Groq limit."""
+    if not database.use_daily_message(user_id):
+        raise HTTPException(429, f"You have used your {database.DAILY_MESSAGES} messages for today. Come back tomorrow.")
+
+
+def get_places(user_id):
+    return database.get_locations(user_id) or DEFAULT_PLACES
+
+
 def make_agent(resume_text, user_id):
-    secrets = tomllib.loads((FOLDER / ".streamlit" / "secrets.toml").read_text(encoding="utf-8"))
+    secrets = read_secrets()
     api_key = secrets["GROQ_API_KEY"]
-    return JobAgent(Toolbox(resume_text, api_key, MODEL, database.UserJobs(user_id)), TOOL_SCHEMAS, api_key, MODEL)
+    job_search = JobSearch(secrets.get("JSEARCH_API_KEY"))
+    toolbox = Toolbox(resume_text, api_key, MODEL, job_search, database.UserJobs(user_id), lambda: get_places(user_id))
+    return JobAgent(toolbox, TOOL_SCHEMAS, api_key, MODEL)
 
 
 def get_chat(chat_id: str, user_id: int = Depends(current_user)):
     """Find a chat, but only if it belongs to this user. Others get "not found", so they learn nothing."""
-    chat = chats.get(chat_id)
+    with open_lock:  # two requests at once must not open the same chat twice
+        chat = chats.get(chat_id)
+        if chat is None:
+            saved = database.get_chat(chat_id, user_id)
+            if saved:
+                chat = open_chat(chat_id, user_id, saved["resume_text"])
+                if saved["state"]:
+                    chat.load(saved["state"])
     if chat is None or chat.user_id != user_id:
         raise HTTPException(404, "Chat not found. Start a new one.")
     return chat
 
 
-@app.post("/chats", status_code=201)
-def create_chat(resume: UploadFile | None = None, user_id: int = Depends(current_user)):
-    """Start a chat. Send a resume PDF, or nothing to use the sample resume."""
-    source = SAMPLE_RESUME
-    if resume:
-        data = resume.file.read(MAX_PDF_BYTES + 1)
-        if len(data) > MAX_PDF_BYTES:
-            raise HTTPException(413, "The PDF is larger than 5 MB.")
-        source = BytesIO(data)
-    try:
-        text = extract_text_from_pdf(source)
-    except Exception:
-        raise HTTPException(400, "Could not read that PDF.")
-    if not text:
-        raise HTTPException(400, "No text found in the PDF. It may be a scanned image.")
+def open_chat(chat_id, user_id, resume_text):
+    """Put a chat in memory. The user's oldest open chats leave the memory, but stay in the database."""
+    chats[chat_id] = Chat(chat_id, user_id, make_agent(resume_text, user_id))
+    own = [key for key, chat in list(chats.items()) if chat.user_id == user_id]
+    for old_id in own[:-MAX_OPEN_CHATS]:
+        if chats[old_id].status != "working":
+            chats.pop(old_id, None)
+    return chats[chat_id]
 
+
+@app.get("/chats")
+def list_chats(user_id: int = Depends(current_user)):
+    return database.list_chats(user_id)
+
+
+@app.post("/chats", status_code=201)
+def create_chat(user_id: int = Depends(current_user)):
+    """Start a chat with the user's saved resume, or with the sample resume if there is none."""
+    resume = database.get_resume(user_id)
+    text = resume["text"] if resume else extract_text_from_pdf(SAMPLE_RESUME)
     chat_id = uuid.uuid4().hex
-    chats[chat_id] = Chat(user_id, make_agent(text, user_id))
-    own_chats = [key for key, chat in list(chats.items()) if chat.user_id == user_id]
-    for old_id in own_chats[:-MAX_CHATS_PER_USER]:
-        chats.pop(old_id, None)
+    database.add_chat(chat_id, user_id, text, own_resume=resume is not None)
+    with open_lock:
+        open_chat(chat_id, user_id, text)
     return {"chat_id": chat_id}
+
+
+@app.delete("/chats/{chat_id}")
+def delete_chat(chat_id: str, user_id: int = Depends(current_user)):
+    database.delete_chat(chat_id, user_id)
+    forget_deleted_chats(user_id)
+    return {"status": "deleted"}
+
+
+def forget_deleted_chats(user_id):
+    """Remove from memory the chats that are no longer in the database."""
+    with open_lock:
+        for key, chat in list(chats.items()):
+            if chat.user_id == user_id and database.get_chat(key, user_id) is None:
+                chats.pop(key)
 
 
 @app.get("/chats/{chat_id}")
@@ -227,8 +307,7 @@ def read_chat(chat: Chat = Depends(get_chat)):
 @app.post("/chats/{chat_id}/messages", status_code=202)
 def send_message(message: Message, chat: Chat = Depends(get_chat)):
     def prepare():
-        if not database.use_daily_message(chat.user_id):
-            raise HTTPException(429, f"You have used your {database.DAILY_MESSAGES} messages for today. Come back tomorrow.")
+        count_message(chat.user_id)
         chat.agent.ask(message.text)
         chat.steps.append({"type": "user", "text": message.text})
 
@@ -253,3 +332,105 @@ def retry(chat: Chat = Depends(get_chat)):
 @app.get("/saved-jobs")
 def saved_jobs(user_id: int = Depends(current_user)):
     return database.UserJobs(user_id).load()
+
+
+@app.post("/chats/{chat_id}/jobs/{job_id}/save", status_code=201)
+def save_job(job_id: str, chat: Chat = Depends(get_chat)):
+    """The Save button. Only a job that was found in this chat can be saved."""
+    try:
+        chat.agent.toolbox.save_by_user(job_id)
+    except ToolError:
+        raise HTTPException(404, "Job not found in this chat.")
+    return database.UserJobs(chat.user_id).load()
+
+
+@app.patch("/saved-jobs/{job_id:path}")  # :path, because a job id may contain "/"
+def change_saved_job(job_id: str, change: JobChange, user_id: int = Depends(current_user)):
+    jobs = database.UserJobs(user_id)
+    if change.status:
+        jobs.set_status(job_id, change.status)
+    if change.cover_letter:
+        jobs.set_cover_letter(job_id, change.cover_letter)
+    return jobs.load()
+
+
+@app.post("/saved-jobs/{job_id:path}/cover-letter")
+def create_cover_letter(job_id: str, user_id: int = Depends(current_user)):
+    """Write a letter with AI and save it with the job."""
+    jobs = database.UserJobs(user_id)
+    job = jobs.get(job_id)
+    if job is None:
+        raise HTTPException(404, "This job is not in your saved jobs.")
+    resume = database.get_resume(user_id)
+    if resume is None:  # a letter about the made-up person in the sample would be misleading
+        raise HTTPException(400, "Upload your own resume first. The letter is written from it.")
+    count_message(user_id)
+    try:
+        letter = write_cover_letter(resume["text"], job, read_secrets()["GROQ_API_KEY"], MODEL)
+    except DailyLimitError as error:
+        raise HTTPException(503, str(error))
+    except (OpenAIError, ValueError) as error:
+        print(f"Cover letter error: {error}")  # details stay on the server
+        raise HTTPException(502, "The AI could not write the letter this time. Please try again.")
+    jobs.set_cover_letter(job_id, letter)
+    return jobs.load()
+
+
+@app.delete("/saved-jobs/{job_id:path}")
+def remove_saved_job(job_id: str, user_id: int = Depends(current_user)):
+    database.UserJobs(user_id).remove(job_id)
+    return database.UserJobs(user_id).load()
+
+
+# ---------- Locations ----------
+@app.get("/locations")
+def read_locations(user_id: int = Depends(current_user)):
+    return get_places(user_id)
+
+
+@app.put("/locations")
+def save_locations(new: Locations, user_id: int = Depends(current_user)):
+    """Replace the user's list. The order matters: the agent searches from first to last."""
+    places = {}  # lowercase name -> name, so "raipur" and "Raipur" count as one
+    for text in new.locations:
+        place = " ".join(text.split())
+        # Only letters, because this text goes to the job search and to the LLM.
+        if not 2 <= len(place) <= 40 or not all(char.isascii() and char.isalpha() or char in " .'-" for char in place):
+            raise HTTPException(400, "Write the place in English letters, like Raipur.")
+        places.setdefault(place.lower(), place)
+    if not 1 <= len(places) <= MAX_LOCATIONS:
+        raise HTTPException(400, f"Choose 1 to {MAX_LOCATIONS} locations.")
+    database.set_locations(user_id, list(places.values()))
+    return get_places(user_id)
+
+
+# ---------- Resume ----------
+@app.get("/resume")
+def read_resume(user_id: int = Depends(current_user)):
+    """Only the file name. The website does not need the text."""
+    resume = database.get_resume(user_id)
+    return {"name": resume["name"] if resume else None}
+
+
+@app.post("/resume", status_code=201)
+def save_resume(resume: UploadFile, user_id: int = Depends(current_user)):
+    """Save the text of a resume PDF. New chats use it."""
+    data = resume.file.read(MAX_PDF_BYTES + 1)
+    if len(data) > MAX_PDF_BYTES:
+        raise HTTPException(413, "The PDF is larger than 5 MB.")
+    try:
+        text = extract_text_from_pdf(BytesIO(data))
+    except Exception:
+        raise HTTPException(400, "Could not read that PDF.")
+    if not text:
+        raise HTTPException(400, "No text found in the PDF. It may be a scanned image.")
+    name = (resume.filename or "resume.pdf")[-100:]
+    database.set_resume(user_id, name, text[:MAX_RESUME_CHARS])
+    return {"name": name}
+
+
+@app.delete("/resume")
+def delete_resume(user_id: int = Depends(current_user)):
+    database.delete_resume(user_id)
+    forget_deleted_chats(user_id)
+    return {"name": None}

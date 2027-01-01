@@ -5,6 +5,7 @@ import streamlit as st
 
 from agent import JobAgent
 from analyzer import extract_text_from_pdf
+from job_search import JobSearch
 from models import MODELS
 from tools import TOOL_SCHEMAS, FileJobs, Toolbox
 
@@ -91,7 +92,8 @@ state = st.session_state
 setup = (model, resume_text)
 if new_chat or state.get("setup") != setup:
     state.setup = setup
-    state.agent = JobAgent(Toolbox(resume_text, api_key, model), TOOL_SCHEMAS, api_key, model)
+    toolbox = Toolbox(resume_text, api_key, model, JobSearch(get_secret("JSEARCH_API_KEY")))
+    state.agent = JobAgent(toolbox, TOOL_SCHEMAS, api_key, model)
     state.chat = []
     state.approval = None
     state.failed = False
@@ -100,14 +102,16 @@ with st.sidebar:
     st.header("⭐ Saved jobs")
     saved_jobs = FileJobs().load()
     for job in saved_jobs:
-        st.markdown(f"**{job['title']}**, {job['location']} ({job['score']}/100)")
+        st.markdown(f"**{job['title']}**, {job['location']} ({job['score'] or '-'}/100)")
         st.caption(job["reason"])
+        if job.get("apply_link"):
+            st.link_button("Apply", job["apply_link"])
     if not saved_jobs:
         st.caption("Nothing saved yet")
 
 # ---------- Chat ----------
 st.title("🧭 Job Agent")
-st.caption("An AI agent that reads your resume, searches jobs, scores them and saves the best one. Demo job data.")
+st.caption("An AI agent that reads your resume, searches jobs, scores them and saves the best one.")
 
 for item in state.chat:
     show_item(item)
